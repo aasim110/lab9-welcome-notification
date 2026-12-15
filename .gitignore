@@ -1,0 +1,12 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Adobe I/O project config and secrets (never commit)
+.env
+.aio
+*.env.local
+
+# Logs and OS files
+npm-debug.log*
+.DS_Store
