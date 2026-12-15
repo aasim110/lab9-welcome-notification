@@ -5,5 +5,12 @@
     "label": "Webhook Capture Base URL",
     "name": "webhook_capture_base_url",
     "type": "url"
+  },
+  {
+    "default": "mailinator.com,tempmail.com,10minutemail.com",
+    "description": "Comma-separated list of disposable email domains to block at registration.",
+    "label": "Blocked Email Domains",
+    "name": "blocked_email_domains",
+    "type": "text"
   }
 ]

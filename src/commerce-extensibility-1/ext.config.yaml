@@ -4,7 +4,6 @@ hooks:
   pre-app-build: EXTENSION=extensibility/1 npx aio-commerce-lib-app hooks pre-app-build
 
 operations:
-  # These worker processes definitions are auto-generated. Do not remove or manually edit.
   workerProcess:
     - type: action
       impl: app-management/app-config
@@ -15,7 +14,6 @@ operations:
 
 runtimeManifest:
   packages:
-    # This package definition is auto-generated. Do not remove or manually edit.
     app-management:
       license: Apache-2.0
       actions:
@@ -54,3 +52,12 @@ runtimeManifest:
           runtime: nodejs:24
           annotations:
             require-adobe-auth: false
+        block-disposable-email-domains:
+          function: actions/block-disposable-email-domains/index.js
+          web: "yes"
+          runtime: nodejs:24
+          annotations:
+            final: true
+            require-adobe-auth: true
+          limits:
+            timeout: 10000
