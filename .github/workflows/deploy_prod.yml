@@ -104,6 +104,8 @@ jobs:
           AIO_PROJECT_ID: ${{ secrets.AIO_PROJECT_ID }}
           AIO_PROJECT_NAME: ${{ secrets.AIO_PROJECT_NAME }}
           AIO_PROJECT_ORG_ID: ${{ secrets.AIO_PROJECT_ORG_ID }}
+          # Read by the App Management post-deploy hook; double underscores become `project.org.ims_org_id`.
+          AIO_PROJECT_ORG_IMS__ORG__ID: ${{ secrets.IMSORGID }}
           AIO_PROJECT_WORKSPACE_ID: ${{ secrets.AIO_PROJECT_WORKSPACE_ID }}
           AIO_PROJECT_WORKSPACE_NAME: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
           AIO_PROJECT_WORKSPACE_DETAILS_SERVICES: ${{ secrets.AIO_PROJECT_WORKSPACE_DETAILS_SERVICES }}

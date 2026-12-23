@@ -25,6 +25,7 @@ GitHub Release   evidence + validate --> [reviewer] --> deploy (environment: pro
 | Actions pinned to commit SHAs | A moved tag cannot change what runs with credentials |
 | Stage deploy uses `stage-deploy` | Reviewers there do not block pull-request tests |
 | `@lezer/lr` pinned to 1.4.13 inside the CLI (added after the patch) | 1.4.14 breaks every web build with "Undefined dialect json specified" |
+| `IMSORGID` also passed as `AIO_PROJECT_ORG_IMS__ORG__ID` (added after the patch) | Without it the App Management post-deploy hook fails with "org-mismatch" |
 | `CUSTOMER_KEY_SECRET` passed to deploy | The app needs it for one-way customer keys |
 
 ## Threat analysis
