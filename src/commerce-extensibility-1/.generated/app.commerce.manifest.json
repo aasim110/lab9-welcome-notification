@@ -3,7 +3,6 @@
     "customer": {
       "massActions": [
         {
-          "aclProtected": true,
           "id": "welcome-delivery-history",
           "label": "Welcome Delivery History",
           "path": "#/delivery-history",
@@ -14,7 +13,6 @@
       ]
     },
     "menu": {
-      "aclProtected": true,
       "description": "Welcome notification delivery attempts for a customer.",
       "id": "customer_welcome_log",
       "label": "Welcome Delivery History",
@@ -90,7 +88,7 @@
     "displayName": "customer-welcome-notifier-lab9",
     "id": "customer-welcome-notifier-lab9",
     "upgradeMode": "manual",
-    "version": "1.2.0"
+    "version": "1.2.1"
   },
   "webhooks": [
     {

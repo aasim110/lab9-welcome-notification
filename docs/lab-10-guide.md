@@ -64,10 +64,10 @@ If it targets `production` or deploys before you approve, cancel it.
 ## 6. Finish the Stage installation
 
 1. `aio app db status` must report the database as provisioned.
-2. In Commerce App Management, upgrade the app to 1.2.0. If no upgrade is offered, uninstall and reinstall it.
+2. In Commerce App Management, upgrade the app to 1.2.1. If no upgrade is offered, uninstall and reinstall it.
 3. `aio app db index list welcome_delivery_history` must show `uq_attempt_id` and `ix_customer_event_time`. If not, reinstall.
 4. Delete the old log, which contains **raw email addresses**: `aio app state del welcome-log`
-5. Grant your Admin role the app's Welcome Delivery History permissions.
+5. No role change is needed: the view is not ACL-protected since 1.2.1 (see the release evidence).
 
 ## 7. Smoke test (workbook page 9, part 3)
 

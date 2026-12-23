@@ -1,4 +1,4 @@
-# Release evidence: customer-welcome-notifier-lab9 1.2.0
+# Release evidence: customer-welcome-notifier-lab9 1.2.1
 
 Release decision: NOT APPROVED
 
@@ -24,7 +24,7 @@ Replace every TODO. Record links and names only, never credential values or cust
 - Indexes: unique `attempt_id`; `customer_key` + newest `event_at` + `attempt_id`.
 - Retries: a failed attempt may be retried; a delivered one is never re-sent.
 - Known limit: if the service accepts a message but its reply is lost, or the action dies before recording the result, a retry can send again. Closing that gap needs an idempotency key supported by the welcome service.
-- History access: Commerce permissions hide the view. The action itself checks the Adobe token and organisation, not the individual Admin role.
+- History access: `aclProtected` was removed in 1.2.1 because no Admin role could be granted in the training instance, so every Commerce Admin user can open the view. This deviates from the lab's ACL requirement; restore it before any Production release. The action still requires an Adobe token and this organisation.
 
 ## Checks
 
@@ -33,7 +33,7 @@ Replace every TODO. Record links and names only, never credential values or cust
 | Pull-request run (no deployment) | TODO |
 | Stage deployment run and approver | TODO |
 | Stage app URL | TODO |
-| App installed at 1.2.0; both indexes present | TODO |
+| App installed at 1.2.1; both indexes present | TODO |
 | One customer: one delivery, one State record, one history row | TODO |
 | Redelivery returned `already_welcomed` | TODO |
 | History view: result, empty and error states | TODO |

@@ -1,6 +1,6 @@
 {
   "name": "customer-welcome-notifier-lab9",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "dependencies": {
     "@adobe/aio-commerce-lib-admin-ui": "^1.1.0",
