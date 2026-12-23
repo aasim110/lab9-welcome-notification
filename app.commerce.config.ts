@@ -6,7 +6,7 @@ export default defineConfig({
     id: "customer-welcome-notifier-lab9",
     displayName: "customer-welcome-notifier-lab9",
     description: "Notifies an external welcome service when a new Commerce customer account is created, ignoring later profile or address updates.",
-    version: "1.1.0",
+    version: "1.2.0",
     upgradeMode: "manual",
   },
   eventing: {
@@ -58,12 +58,30 @@ export default defineConfig({
       default: "mailinator.com,tempmail.com,10minutemail.com",
     }],
   },
+  installation: {
+    customInstallationSteps: [{
+      script: "./scripts/setup-database.js",
+      name: "Set up welcome delivery history",
+      description: "Creates the unique attempt index and the customer/event-time index.",
+    }],
+  },
   adminUi: {
+    customer: {
+      massActions: [{
+        type: "view",
+        id: "welcome-delivery-history",
+        label: "Welcome Delivery History",
+        title: "Welcome Delivery History",
+        path: "#/delivery-history",
+        selectionLimit: 1,
+        aclProtected: true,
+      }],
+    },
     // This extension point cannot create a dedicated top-level "Customer Welcome" group.
     menu: {
       id: "customer_welcome_log",
-      label: "Customer Welcome Log",
-      description: "Recent customer welcome notification outcomes.",
+      label: "Welcome Delivery History",
+      description: "Welcome notification delivery attempts for a customer.",
       parentMenu: MENU_CUSTOMERS,
       aclProtected: true,
     },

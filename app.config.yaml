@@ -1,3 +1,15 @@
+application:
+  hooks:
+    # Extension-only apps skip database provisioning unless this directory exists.
+    post-app-build: mkdir -p dist/application/actions
+    # Makes `aio app test` run the real suite instead of an empty Jest run.
+    test: npm run test:contracts
+  runtimeManifest:
+    packages: {}
+    database:
+      auto-provision: true
+      region: amer # Must equal DB_REGION in src/commerce-extensibility-1/lib/db.js
+
 extensions:
   # This extension is required for Admin UI. Do not remove.
   commerce/backend-ui/2:

@@ -1,0 +1,432 @@
+diff --git a/.github/workflows/deploy_prod.yml b/.github/workflows/deploy_prod.yml
+index 9c33e77..7086d55 100644
+--- a/.github/workflows/deploy_prod.yml
++++ b/.github/workflows/deploy_prod.yml
+@@ -1,34 +1,83 @@
+-name: AIO App CI
++name: AIO App CI - Production
+ 
+ on:
+   release:
+     types: [released]
++
++permissions:
++  contents: read
++
+ jobs:
++  evidence:
++    name: Require release evidence
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++      actions: read
++    steps:
++      - name: Checkout
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - name: Evidence is approved and this commit passed Stage
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          if grep -q 'TODO' docs/release-evidence.md || ! grep -qx 'Release decision: APPROVED' docs/release-evidence.md; then
++            echo "::error::docs/release-evidence.md is incomplete or not approved"; exit 1
++          fi
++          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy_stage.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)
++          if [ "$runs" -lt 1 ]; then
++            echo "::error::This commit has no successful Stage deployment"; exit 1
++          fi
++
++  validate:
++    uses: ./.github/workflows/validate.yml
++    with:
++      ref: ${{ github.sha }}
++
+   deploy:
+     name: Deploy to Prod
+     runs-on: ${{ matrix.os }}
++    needs: [evidence, validate]
+     environment: production
++    concurrency:
++      group: deploy-production-workspace
++      cancel-in-progress: false
+     strategy:
+       max-parallel: 1
+       matrix:
+-        node-version: ['20']
++        node-version: ['24'] # Matches the nodejs:24 action runtime
+         os: [ubuntu-latest]
+     steps:
++      - name: Confirm the target workspace
++        env:
++          WORKSPACE: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
++          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
++        run: |
++          if [ "$WORKSPACE" != "Production" ]; then
++            echo "::error::This environment does not hold Production workspace values"; exit 1
++          fi
++          if [ "${#CUSTOMER_KEY_SECRET}" -lt 32 ]; then
++            echo "::error::CUSTOMER_KEY_SECRET is missing or shorter than 32 characters"; exit 1
++          fi
+       - name: Checkout
+-        uses: actions/checkout@v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
+       - name: Use Node.js ${{ matrix.node-version }}
+-        uses: actions/setup-node@v4
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: ${{ matrix.node-version }}
+       - name: npm install
+-        run: npm i
++        run: npm ci
+       - name: Setup CLI
+-        uses: adobe/aio-cli-setup-action@1.3.0
++        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+         with:
+           os: ${{ matrix.os }}
+           version: 11.x.x
+       - name: Auth
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: oauth_sts
+@@ -41,13 +90,14 @@ jobs:
+       - name: Build
+         env:
+           AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: build
+       - name: Deploy
+         env:
+           AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
++          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+           AIO_RUNTIME_AUTH: ${{ secrets.AIO_RUNTIME_AUTH }}
+           AIO_PROJECT_ID: ${{ secrets.AIO_PROJECT_ID }}
+           AIO_PROJECT_NAME: ${{ secrets.AIO_PROJECT_NAME }}
+@@ -55,7 +105,7 @@ jobs:
+           AIO_PROJECT_WORKSPACE_ID: ${{ secrets.AIO_PROJECT_WORKSPACE_ID }}
+           AIO_PROJECT_WORKSPACE_NAME: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+           AIO_PROJECT_WORKSPACE_DETAILS_SERVICES: ${{ secrets.AIO_PROJECT_WORKSPACE_DETAILS_SERVICES }}
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: deploy
+diff --git a/.github/workflows/deploy_stage.yml b/.github/workflows/deploy_stage.yml
+index e29c667..8435546 100644
+--- a/.github/workflows/deploy_stage.yml
++++ b/.github/workflows/deploy_stage.yml
+@@ -1,35 +1,97 @@
+-name: AIO App CI
++name: AIO App CI - Stage
+ 
+ on:
+   push:
+     branches:
+       - main
++  # Rollback uses this same reviewer-gated workflow against an earlier commit on main.
++  workflow_dispatch:
++    inputs:
++      commit:
++        description: Full SHA of a commit already on main
++        type: string
++        required: true
++
++permissions:
++  contents: read
++
+ jobs:
++  resolve:
++    name: Resolve the reviewed commit
++    if: github.ref == 'refs/heads/main'
++    runs-on: ubuntu-latest
++    outputs:
++      sha: ${{ steps.commit.outputs.sha }}
++    steps:
++      - name: Checkout
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          fetch-depth: 0
++          persist-credentials: false
++      - name: Accept only commits on main
++        id: commit
++        env:
++          REQUESTED: ${{ inputs.commit || github.sha }}
++        run: |
++          if ! [[ "$REQUESTED" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$REQUESTED" origin/main; then
++            echo "::error::The commit must be a full SHA already on main"; exit 1
++          fi
++          echo "sha=$REQUESTED" >> "$GITHUB_OUTPUT"
++          {
++            echo "### Awaiting approval: Stage deployment"
++            echo "- Target: **Stage** workspace, through the stage-deploy environment"
++            echo "- Commit: $REQUESTED"
++          } >> "$GITHUB_STEP_SUMMARY"
++
++  validate:
++    needs: resolve
++    uses: ./.github/workflows/validate.yml
++    with:
++      ref: ${{ needs.resolve.outputs.sha }}
++
+   deploy:
+     name: Deploy to Stage
+     runs-on: ${{ matrix.os }}
+-    environment: stage
++    needs: [resolve, validate]
++    environment: stage-deploy # Has required reviewers; `stage` does not, so pull requests can test
++    concurrency:
++      group: deploy-stage-workspace
++      cancel-in-progress: false
+     strategy:
+       max-parallel: 1
+       matrix:
+-        node-version: ['20']
++        node-version: ['24'] # Matches the nodejs:24 action runtime
+         os: [ubuntu-latest]
+     steps:
++      - name: Confirm the target workspace
++        env:
++          WORKSPACE: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
++          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
++        run: |
++          if [ "$WORKSPACE" != "Stage" ]; then
++            echo "::error::This environment does not hold Stage workspace values"; exit 1
++          fi
++          if [ "${#CUSTOMER_KEY_SECRET}" -lt 32 ]; then
++            echo "::error::CUSTOMER_KEY_SECRET is missing or shorter than 32 characters"; exit 1
++          fi
+       - name: Checkout
+-        uses: actions/checkout@v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          ref: ${{ needs.resolve.outputs.sha }}
++          persist-credentials: false
+       - name: Use Node.js ${{ matrix.node-version }}
+-        uses: actions/setup-node@v4
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: ${{ matrix.node-version }}
+       - name: npm install
+-        run: npm i
++        run: npm ci
+       - name: Setup CLI
+-        uses: adobe/aio-cli-setup-action@1.3.0
++        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+         with:
+           os: ${{ matrix.os }}
+           version: 11.x.x
+       - name: Auth
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: oauth_sts
+@@ -42,13 +104,14 @@ jobs:
+       - name: Build
+         env:
+           AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: build
+       - name: Deploy
+         env:
+           AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
++          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+           AIO_RUNTIME_AUTH: ${{ secrets.AIO_RUNTIME_AUTH }}
+           AIO_PROJECT_ID: ${{ secrets.AIO_PROJECT_ID }}
+           AIO_PROJECT_NAME: ${{ secrets.AIO_PROJECT_NAME }}
+@@ -56,8 +119,18 @@ jobs:
+           AIO_PROJECT_WORKSPACE_ID: ${{ secrets.AIO_PROJECT_WORKSPACE_ID }}
+           AIO_PROJECT_WORKSPACE_NAME: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+           AIO_PROJECT_WORKSPACE_DETAILS_SERVICES: ${{ secrets.AIO_PROJECT_WORKSPACE_DETAILS_SERVICES }}
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: deploy
+           noPublish: true
++      - name: Deployment record
++        env:
++          SHA: ${{ needs.resolve.outputs.sha }}
++          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
++        run: |
++          {
++            echo "### Deployed to Stage"
++            echo "- Commit: $SHA"
++            echo "- Run: $RUN_URL"
++          } >> "$GITHUB_STEP_SUMMARY"
+diff --git a/.github/workflows/pr_test.yml b/.github/workflows/pr_test.yml
+index 18f13f9..317aca0 100644
+--- a/.github/workflows/pr_test.yml
++++ b/.github/workflows/pr_test.yml
+@@ -1,31 +1,51 @@
+-name: AIO App CI
++name: AIO App CI - PR
+ 
++# Never pull_request_target: that would run contributor code with secrets.
+ on: [pull_request]
++
++permissions:
++  contents: read
++
++concurrency:
++  group: pr-${{ github.event.pull_request.number }}
++  cancel-in-progress: true
++
+ jobs:
++  validate:
++    # Every pull request, including forks: no secrets, no environment.
++    uses: ./.github/workflows/validate.yml
++    with:
++      ref: ${{ github.sha }}
++
+   test:
+-    name: Test PR
++    name: Test PR with Stage authentication
++    needs: validate
++    # Only branches in this repository receive Stage values. Nothing in this workflow deploys.
++    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+     runs-on: ${{ matrix.os }}
+     environment: stage
+     strategy:
+       matrix:
+-        node-version: ['20']
+-        os: [macOS-latest, ubuntu-latest, windows-latest]
++        node-version: ['24'] # Matches the nodejs:24 action runtime
++        os: [ubuntu-latest] # The only platform that deploys
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
+       - name: Use Node.js ${{ matrix.node-version }}
+-        uses: actions/setup-node@v4
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: ${{ matrix.node-version }}
+       - name: npm install
+-        run: npm i
++        run: npm ci
+       - name: Setup CLI
+-        uses: adobe/aio-cli-setup-action@1.3.0
++        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+         with:
+           os: ${{ matrix.os }}
+           version: 11.x.x
+       - name: Auth
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: oauth_sts
+@@ -38,12 +58,11 @@ jobs:
+       - name: Build
+         env:
+           AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+-        uses: adobe/aio-apps-action@4.1.0
++        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+         with:
+           os: ${{ matrix.os }}
+           command: build
+       - name: Test
+-        uses: adobe/aio-apps-action@4.1.0
+-        with:
+-          os: ${{ matrix.os }}
+-          command: test
++        # aio-apps-action's `test` command runs `jest --passWithNoTests ./test`, not `aio app test`,
++        # so it would miss this app's suites. This calls the CLI command itself.
++        run: aio app test
+diff --git a/.github/workflows/validate.yml b/.github/workflows/validate.yml
+new file mode 100644
+index 0000000..49accec
+--- /dev/null
++++ b/.github/workflows/validate.yml
+@@ -0,0 +1,78 @@
++name: Validate (credential-free)
++
++# Shared by pull requests, Stage and Production. Receives no secrets and names no environment.
++on:
++  workflow_call:
++    inputs:
++      ref:
++        description: Commit to validate
++        type: string
++        required: true
++
++permissions:
++  contents: read
++
++jobs:
++  validate:
++    name: Test, build and scan
++    runs-on: ubuntu-latest
++    timeout-minutes: 20
++    steps:
++      - name: Checkout
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          ref: ${{ inputs.ref }}
++          fetch-depth: 0
++          persist-credentials: false
++      - name: Use Node.js 24
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++        with:
++          node-version: '24'
++      - name: Secret scan
++        env:
++          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
++        run: |
++          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
++          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
++          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
++          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
++          if git ls-files | grep -E '(^|/)(\.env|\.aio|workspace[^/]*\.json|console\.json)$'; then
++            echo "::error::A credential or workspace file is tracked in Git"; exit 1
++          fi
++      - name: Install
++        run: npm ci
++      - name: Unit tests
++        run: |
++          set -o pipefail
++          mkdir -p "$RUNNER_TEMP/evidence"
++          npm test 2>&1 | tee "$RUNNER_TEMP/evidence/npm-test.log"
++      - name: Setup CLI
++        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
++        with:
++          os: ubuntu-latest
++          version: 11.x.x
++      - name: Build
++        run: |
++          set -o pipefail
++          aio app build 2>&1 | tee "$RUNNER_TEMP/evidence/aio-app-build.log"
++      - name: Type check
++        run: npm run typecheck
++      - name: Generated App Management artifacts match app.commerce.config
++        run: |
++          if [ -n "$(git status --porcelain -- ':(glob)src/*/.generated/**' ':(glob)src/*/ext.config.yaml' app.config.yaml install.yaml)" ]; then
++            git --no-pager diff
++            echo "::error::Generated artifacts are stale. Run 'aio app build' and commit the result."; exit 1
++          fi
++      - name: Record commit
++        run: git rev-parse HEAD > "$RUNNER_TEMP/evidence/commit.txt"
++      - name: Keep evidence
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: validation-evidence
++          # Named files only, so .env, .aio and workspace.json can never be swept in.
++          path: |
++            ${{ runner.temp }}/evidence/npm-test.log
++            ${{ runner.temp }}/evidence/aio-app-build.log
++            ${{ runner.temp }}/evidence/commit.txt
++          if-no-files-found: error
++          retention-days: 90

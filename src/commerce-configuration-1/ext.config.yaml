@@ -1,6 +1,8 @@
 # The [pre-app-build] hooks are auto-generated. Do not remove or manually edit.
 hooks:
   pre-app-build: EXTENSION=configuration/1 npx aio-commerce-lib-app hooks pre-app-build
+  # Makes `aio app test` run a real check instead of an empty Jest run.
+  test: npm run typecheck:actions
 
 operations:
   # These worker processes definitions are auto-generated. Do not remove or manually edit.

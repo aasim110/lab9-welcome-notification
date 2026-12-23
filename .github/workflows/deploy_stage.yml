@@ -1,0 +1,138 @@
+name: AIO App CI - Stage
+
+on:
+  push:
+    branches:
+      - main
+  # Rollback uses this same reviewer-gated workflow against an earlier commit on main.
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of a commit already on main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve the reviewed commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Accept only commits on main
+        id: commit
+        env:
+          REQUESTED: ${{ inputs.commit || github.sha }}
+        run: |
+          if ! [[ "$REQUESTED" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$REQUESTED" origin/main; then
+            echo "::error::The commit must be a full SHA already on main"; exit 1
+          fi
+          echo "sha=$REQUESTED" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Awaiting approval: Stage deployment"
+            echo "- Target: **Stage** workspace, through the stage-deploy environment"
+            echo "- Commit: $REQUESTED"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    needs: resolve
+    uses: ./.github/workflows/validate.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  deploy:
+    name: Deploy to Stage
+    runs-on: ${{ matrix.os }}
+    needs: [resolve, validate]
+    environment: stage-deploy # Has required reviewers; `stage` does not, so pull requests can test
+    concurrency:
+      group: deploy-stage-workspace
+      cancel-in-progress: false
+    strategy:
+      max-parallel: 1
+      matrix:
+        node-version: ['24'] # Matches the nodejs:24 action runtime
+        os: [ubuntu-latest]
+    steps:
+      - name: Confirm the target workspace
+        env:
+          WORKSPACE: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+        run: |
+          if [ "$WORKSPACE" != "Stage" ]; then
+            echo "::error::This environment does not hold Stage workspace values"; exit 1
+          fi
+          if [ "${#CUSTOMER_KEY_SECRET}" -lt 32 ]; then
+            echo "::error::CUSTOMER_KEY_SECRET is missing or shorter than 32 characters"; exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: npm install
+        run: npm ci
+      - name: Setup CLI
+        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+        with:
+          os: ${{ matrix.os }}
+          version: 11.x.x
+      - name: Pin the CLI's JSON parser
+        run: .github/scripts/pin-cli-parser.sh
+      - name: Auth
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: oauth_sts
+          CLIENTID: ${{ secrets.CLIENTID }}
+          CLIENTSECRET: ${{ secrets.CLIENTSECRET }}
+          TECHNICALACCOUNTID: ${{ secrets.TECHNICALACCID }}
+          TECHNICALACCOUNTEMAIL: ${{ secrets.TECHNICALACCEMAIL }}
+          IMSORGID: ${{ secrets.IMSORGID }}
+          SCOPES: ${{ secrets.SCOPES }}
+      - name: Build
+        env:
+          AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: build
+      - name: Deploy
+        env:
+          AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+          AIO_RUNTIME_AUTH: ${{ secrets.AIO_RUNTIME_AUTH }}
+          AIO_PROJECT_ID: ${{ secrets.AIO_PROJECT_ID }}
+          AIO_PROJECT_NAME: ${{ secrets.AIO_PROJECT_NAME }}
+          AIO_PROJECT_ORG_ID: ${{ secrets.AIO_PROJECT_ORG_ID }}
+          AIO_PROJECT_WORKSPACE_ID: ${{ secrets.AIO_PROJECT_WORKSPACE_ID }}
+          AIO_PROJECT_WORKSPACE_NAME: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+          AIO_PROJECT_WORKSPACE_DETAILS_SERVICES: ${{ secrets.AIO_PROJECT_WORKSPACE_DETAILS_SERVICES }}
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: deploy
+          noPublish: true
+      - name: Deployment record
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "### Deployed to Stage"
+            echo "- Commit: $SHA"
+            echo "- Run: $RUN_URL"
+          } >> "$GITHUB_STEP_SUMMARY"

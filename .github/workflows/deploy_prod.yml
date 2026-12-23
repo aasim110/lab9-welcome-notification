@@ -1,0 +1,113 @@
+name: AIO App CI - Production
+
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: Require release evidence
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Evidence is approved and this commit passed Stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if grep -q 'TODO' docs/release-evidence.md || ! grep -qx 'Release decision: APPROVED' docs/release-evidence.md; then
+            echo "::error::docs/release-evidence.md is incomplete or not approved"; exit 1
+          fi
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy_stage.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)
+          if [ "$runs" -lt 1 ]; then
+            echo "::error::This commit has no successful Stage deployment"; exit 1
+          fi
+
+  validate:
+    uses: ./.github/workflows/validate.yml
+    with:
+      ref: ${{ github.sha }}
+
+  deploy:
+    name: Deploy to Prod
+    runs-on: ${{ matrix.os }}
+    needs: [evidence, validate]
+    environment: production
+    concurrency:
+      group: deploy-production-workspace
+      cancel-in-progress: false
+    strategy:
+      max-parallel: 1
+      matrix:
+        node-version: ['24'] # Matches the nodejs:24 action runtime
+        os: [ubuntu-latest]
+    steps:
+      - name: Confirm the target workspace
+        env:
+          WORKSPACE: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+        run: |
+          if [ "$WORKSPACE" != "Production" ]; then
+            echo "::error::This environment does not hold Production workspace values"; exit 1
+          fi
+          if [ "${#CUSTOMER_KEY_SECRET}" -lt 32 ]; then
+            echo "::error::CUSTOMER_KEY_SECRET is missing or shorter than 32 characters"; exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: npm install
+        run: npm ci
+      - name: Setup CLI
+        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+        with:
+          os: ${{ matrix.os }}
+          version: 11.x.x
+      - name: Pin the CLI's JSON parser
+        run: .github/scripts/pin-cli-parser.sh
+      - name: Auth
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: oauth_sts
+          CLIENTID: ${{ secrets.CLIENTID }}
+          CLIENTSECRET: ${{ secrets.CLIENTSECRET }}
+          TECHNICALACCOUNTID: ${{ secrets.TECHNICALACCID }}
+          TECHNICALACCOUNTEMAIL: ${{ secrets.TECHNICALACCEMAIL }}
+          IMSORGID: ${{ secrets.IMSORGID }}
+          SCOPES: ${{ secrets.SCOPES }}
+      - name: Build
+        env:
+          AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: build
+      - name: Deploy
+        env:
+          AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+          CUSTOMER_KEY_SECRET: ${{ secrets.CUSTOMER_KEY_SECRET }}
+          AIO_RUNTIME_AUTH: ${{ secrets.AIO_RUNTIME_AUTH }}
+          AIO_PROJECT_ID: ${{ secrets.AIO_PROJECT_ID }}
+          AIO_PROJECT_NAME: ${{ secrets.AIO_PROJECT_NAME }}
+          AIO_PROJECT_ORG_ID: ${{ secrets.AIO_PROJECT_ORG_ID }}
+          AIO_PROJECT_WORKSPACE_ID: ${{ secrets.AIO_PROJECT_WORKSPACE_ID }}
+          AIO_PROJECT_WORKSPACE_NAME: ${{ secrets.AIO_PROJECT_WORKSPACE_NAME }}
+          AIO_PROJECT_WORKSPACE_DETAILS_SERVICES: ${{ secrets.AIO_PROJECT_WORKSPACE_DETAILS_SERVICES }}
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: deploy
