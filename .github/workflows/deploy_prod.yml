@@ -76,6 +76,8 @@ jobs:
         with:
           os: ${{ matrix.os }}
           version: 11.x.x
+      - name: Pin the CLI's JSON parser
+        run: .github/scripts/pin-cli-parser.sh
       - name: Auth
         uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
         with:

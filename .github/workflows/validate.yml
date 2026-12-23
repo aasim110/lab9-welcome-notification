@@ -51,6 +51,8 @@ jobs:
         with:
           os: ubuntu-latest
           version: 11.x.x
+      - name: Pin the CLI's JSON parser
+        run: .github/scripts/pin-cli-parser.sh
       - name: Build
         run: |
           set -o pipefail
