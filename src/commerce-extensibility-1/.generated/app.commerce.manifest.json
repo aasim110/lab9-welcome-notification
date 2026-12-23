@@ -1,4 +1,13 @@
 {
+  "adminUi": {
+    "menu": {
+      "aclProtected": true,
+      "description": "Recent customer welcome notification outcomes.",
+      "id": "customer_welcome_log",
+      "label": "Customer Welcome Log",
+      "parentMenu": "customers"
+    }
+  },
   "businessConfig": {
     "schema": [
       {
@@ -7,6 +16,13 @@
         "label": "Webhook Capture Base URL",
         "name": "webhook_capture_base_url",
         "type": "url"
+      },
+      {
+        "default": "mailinator.com,tempmail.com,10minutemail.com",
+        "description": "Comma-separated list of disposable email domains to block at registration.",
+        "label": "Blocked Email Domains",
+        "name": "blocked_email_domains",
+        "type": "text"
       }
     ]
   },
@@ -25,6 +41,12 @@
               },
               {
                 "name": "updated_at"
+              },
+              {
+                "name": "id"
+              },
+              {
+                "name": "entity_id"
               }
             ],
             "label": "Customer Saved",
@@ -46,6 +68,33 @@
     "displayName": "customer-welcome-notifier-lab9",
     "id": "customer-welcome-notifier-lab9",
     "upgradeMode": "manual",
-    "version": "1.0.0"
-  }
+    "version": "1.1.0"
+  },
+  "webhooks": [
+    {
+      "category": "validation",
+      "description": "Rejects new customer accounts using blocked email domains.",
+      "label": "Block Disposable Email Domains",
+      "runtimeAction": "customer-welcome/block-disposable-email-domains",
+      "webhook": {
+        "batch_name": "customer_welcome",
+        "fields": [
+          {
+            "name": "customer_id",
+            "source": "data.customer.data_model.id"
+          },
+          {
+            "name": "customer_email",
+            "source": "data.customer.data_model.email"
+          }
+        ],
+        "hook_name": "block_disposable_email_domains",
+        "method": "POST",
+        "required": false,
+        "timeout": 5000,
+        "webhook_method": "observer.customer_save_before",
+        "webhook_type": "before"
+      }
+    }
+  ]
 }
