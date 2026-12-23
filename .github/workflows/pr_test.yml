@@ -1,0 +1,68 @@
+name: AIO App CI - PR
+
+# Never pull_request_target: that would run contributor code with secrets.
+on: [pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    # Every pull request, including forks: no secrets, no environment.
+    uses: ./.github/workflows/validate.yml
+    with:
+      ref: ${{ github.sha }}
+
+  test:
+    name: Test PR with Stage authentication
+    needs: validate
+    # Only branches in this repository receive Stage values. Nothing in this workflow deploys.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ${{ matrix.os }}
+    environment: stage
+    strategy:
+      matrix:
+        node-version: ['24'] # Matches the nodejs:24 action runtime
+        os: [ubuntu-latest] # The only platform that deploys
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: npm install
+        run: npm ci
+      - name: Setup CLI
+        uses: adobe/aio-cli-setup-action@5a7a7313f7024283e7eb384dc79b69b02effb307 # 1.3.0
+        with:
+          os: ${{ matrix.os }}
+          version: 11.x.x
+      - name: Auth
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: oauth_sts
+          CLIENTID: ${{ secrets.CLIENTID }}
+          CLIENTSECRET: ${{ secrets.CLIENTSECRET }}
+          TECHNICALACCOUNTID: ${{ secrets.TECHNICALACCID }}
+          TECHNICALACCOUNTEMAIL: ${{ secrets.TECHNICALACCEMAIL }}
+          IMSORGID: ${{ secrets.IMSORGID }}
+          SCOPES: ${{ secrets.SCOPES }}
+      - name: Build
+        env:
+          AIO_RUNTIME_NAMESPACE: ${{ secrets.AIO_RUNTIME_NAMESPACE }}
+        uses: adobe/aio-apps-action@6d7fdea67de9ef5ee3bf4c730aeaa5eaa7e2c533 # 4.1.0
+        with:
+          os: ${{ matrix.os }}
+          command: build
+      - name: Test
+        # aio-apps-action's `test` command runs `jest --passWithNoTests ./test`, not `aio app test`,
+        # so it would miss this app's suites. This calls the CLI command itself.
+        run: aio app test

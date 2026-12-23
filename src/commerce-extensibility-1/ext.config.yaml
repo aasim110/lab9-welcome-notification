@@ -2,6 +2,8 @@
 hooks:
   post-app-deploy: EXTENSION=extensibility/1 npx aio-commerce-lib-app hooks post-app-deploy
   pre-app-build: EXTENSION=extensibility/1 npx aio-commerce-lib-app hooks pre-app-build
+  # Makes `aio app test` run the real suite instead of an empty Jest run.
+  test: npm run test:events
 
 operations:
   workerProcess:
@@ -50,8 +52,13 @@ runtimeManifest:
           function: actions/customer-welcome-handler/index.js
           web: "no"
           runtime: nodejs:24
+          inputs:
+            CUSTOMER_KEY_SECRET: $CUSTOMER_KEY_SECRET
           annotations:
             require-adobe-auth: false
+            include-ims-credentials: true
+          limits:
+            timeout: 120000
         block-disposable-email-domains:
           function: actions/block-disposable-email-domains/index.js
           web: "yes"

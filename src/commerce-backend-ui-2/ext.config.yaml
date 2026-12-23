@@ -5,6 +5,8 @@ hooks:
   pre-app-build: EXTENSION=backend-ui/2 npx aio-commerce-lib-app hooks pre-app-build
   pre-app-dev: EXTENSION=backend-ui/2 npx aio-commerce-lib-app hooks pre-app-dev
   pre-app-run: EXTENSION=backend-ui/2 npx aio-commerce-lib-app hooks pre-app-run
+  # Makes `aio app test` run the real suite instead of an empty Jest run.
+  test: npm run test:admin-ui
 
 operations:
   view:
@@ -15,10 +17,13 @@ runtimeManifest:
   packages:
     customer-welcome:
       actions:
-        get-welcome-log:
-          function: actions/get-welcome-log/index.js
+        get-delivery-history:
+          function: actions/get-delivery-history/index.js
           web: "yes"
           runtime: nodejs:24
+          inputs:
+            CUSTOMER_KEY_SECRET: $CUSTOMER_KEY_SECRET
           annotations:
             final: true
             require-adobe-auth: true
+            include-ims-credentials: true

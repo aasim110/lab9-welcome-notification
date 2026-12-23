@@ -1,11 +1,17 @@
 # Dependencies and build output
 node_modules/
 dist/
+.parcel-cache/
 
 # Adobe I/O project config and secrets (never commit)
 .env
 .aio
 *.env.local
+workspace*.json
+console.json
+
+# Rewritten by every build with the real workspace namespace
+src/commerce-backend-ui-2/web-src/src/config.json
 
 # Logs and OS files
 npm-debug.log*

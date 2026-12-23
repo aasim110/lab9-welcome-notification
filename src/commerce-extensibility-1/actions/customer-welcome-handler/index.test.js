@@ -1,307 +1,260 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHandler, main } from './index.js';
+import { LEASE_MS } from '../../lib/delivery-history.js';
 import schema from '../../../commerce-configuration-1/.generated/configuration-schema.json' with { type: 'json' };
+import { createFakeDb, dbError } from '../../../../test/fake-db.js';
 
-const captureUrl = 'https://aisenseapi.com/services/v1/webhook_capture';
-const customUrl = 'https://welcome.example.org/capture';
-const event = (updated_at = '2026-10-08 17:00:00') => ({
-  data: { value: { id: 123, email: 'person@example.com', created_at: '2026-10-08 17:00:00', updated_at } },
+const SECRET = 'unit-test-only-not-a-real-secret-value';
+const BASE = 'https://aisenseapi.com/services/v1/webhook_capture';
+const CREATED = '2026-10-08 17:00:00';
+const event = (overrides = {}) => ({
+  CUSTOMER_KEY_SECRET: SECRET,
+  data: { value: { id: 123, email: 'person@example.com', created_at: CREATED, updated_at: CREATED, ...overrides } },
 });
 const response = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+const accept = (base = BASE) => async (url) => url === base
+  ? response(200, { capture_id: 'abc123', update_url: `${base}/abc123` }) : response(200);
+const named = (name) => Object.assign(new Error('person@example.com token-xyz'), { name });
 
-function setup(configValue, fetchImpl, stateOverrides = {}) {
-  const calls = { init: 0, reads: 0, fetch: [], stateInit: 0, stateGet: [], statePut: [] };
+function setup({ config = null, fetchImpl = accept(config ?? BASE), state: overrides = {}, readConfig, db = createFakeDb() } = {}) {
   const values = new Map();
-  const scope = { code: 'global', level: 'global' };
+  const puts = [];
+  const sent = [];
+  const clock = { ms: Date.parse('2026-10-08T17:00:05Z') };
   const state = {
-    get: async (key) => {
-      calls.stateGet.push(key);
-      if (stateOverrides.get) return stateOverrides.get(key);
-      return values.has(key) ? { value: values.get(key) } : undefined;
-    },
+    get: async (key) => { overrides.get?.(key); return values.has(key) ? { value: values.get(key) } : undefined; },
     put: async (key, value, options) => {
-      calls.statePut.push({ key, value, options });
-      if (stateOverrides.put) return stateOverrides.put(key, value, options);
+      overrides.put?.(key, JSON.parse(value));
+      puts.push({ key, value: JSON.parse(value), ttl: options.ttl });
       values.set(key, value);
-      return key;
     },
   };
   const handler = createHandler({
     configurationSchema: schema,
-    initializeState: async () => {
-      calls.stateInit++;
-      if (stateOverrides.init) return stateOverrides.init();
-      return state;
-    },
-    initializeConfig: async ({ schema: received }) => {
-      calls.init++;
-      assert.equal(received, schema);
-    },
-    globalScope: (code, level) => {
-      assert.equal(code, 'global');
-      assert.equal(level, 'global');
-      return scope;
-    },
-    readConfig: async (key, selector) => {
-      calls.reads++;
+    initializeConfig: async ({ schema: received }) => assert.equal(received, schema),
+    globalScope: (code, level) => ({ code, level }),
+    readConfig: readConfig ?? (async (key) => {
       assert.equal(key, 'webhook_capture_base_url');
-      assert.equal(selector, scope);
-      return { config: configValue === null ? null : { value: configValue } };
-    },
-    fetchImpl: async (url, options) => {
-      calls.fetch.push({ url, options });
-      return fetchImpl(url, options);
-    },
+      return { config: config === null ? null : { value: config } };
+    }),
+    initializeState: async () => { overrides.init?.(); return state; },
+    fetchImpl: async (url, options) => { sent.push({ url, options }); return fetchImpl(url, options); },
+    connectDb: db.connect,
+    now: () => new Date(clock.ms),
   });
-  return { handler, calls, values };
+  return { handler, values, puts, sent, db, clock };
 }
 
-const successfulFetch = (baseUrl = captureUrl) => async (url, options) => {
-  assert.equal(options.method, 'POST');
-  assert.equal(options.redirect, 'error');
-  if (url === baseUrl) {
-    assert.equal(options.body, '');
-    return response(200, { capture_id: 'abc123', update_url: `${baseUrl}/abc123` });
-  }
-  assert.equal(url, `${baseUrl}/abc123`);
-  assert.deepEqual(JSON.parse(options.body), { email: 'person@example.com', created_at: '2026-10-08 17:00:00' });
-  return response(200);
-};
+/** Captures every console line, so each scenario can be checked for leaked data. */
+async function captureLogs(run) {
+  const lines = [];
+  const original = { info: console.info, warn: console.warn, error: console.error, log: console.log };
+  for (const level of Object.keys(original)) console[level] = (...args) => lines.push(args.join(' '));
+  try { await run(); } finally { Object.assign(console, original); }
+  return lines;
+}
 
-for (const [label, value, baseUrl] of [['unset', null, captureUrl], ['merchant-configured', customUrl, customUrl]]) {
-  test(`${label} URL sends once, records dedup markers, and logs sent + skipped on redelivery`, async () => {
-    const { handler, calls, values } = setup(value, successfulFetch(baseUrl));
+for (const [label, config] of [['default', null], ['merchant-configured', 'https://welcome.example.org/capture']]) {
+  test(`${label} URL: a new customer is sent once; State and history agree; redelivery is skipped`, async () => {
+    const { handler, puts, sent, db, values } = setup({ config });
     assert.deepEqual(await handler(event()), { statusCode: 200, body: { capture_id: 'abc123' } });
-    assert.equal(calls.init, 1);
-    assert.equal(calls.reads, 1);
-    assert.deepEqual(calls.stateGet, ['welcomed-123', 'in-progress-123', 'welcome-log']);
-    assert.deepEqual(calls.statePut.map(({ key, options }) => [key, options.ttl]), [
-      ['in-progress-123', 60], ['welcomed-123', 2592000], ['welcome-log', 2592000],
-    ]);
-    assert.ok(JSON.parse(values.get('welcomed-123')).welcomedAt);
-    assert.ok(JSON.parse(values.get('in-progress-123')).lockedAt);
-    assert.deepEqual(JSON.parse(values.get('welcome-log'))[0], {
-      entityId: 123, email: 'person@example.com', createdAt: '2026-10-08 17:00:00',
-      sentAt: JSON.parse(values.get('welcome-log'))[0].sentAt, status: 'sent',
-    });
-    assert.ok(!Number.isNaN(Date.parse(JSON.parse(values.get('welcome-log'))[0].sentAt)));
-    assert.deepEqual(calls.fetch.map(({ url }) => url), [baseUrl, `${baseUrl}/abc123`]);
+    assert.deepEqual(sent.map(({ url }) => url), [config ?? BASE, `${config ?? BASE}/abc123`]);
+    assert.ok(sent.every(({ options }) => options.redirect === 'error' && options.method === 'POST'));
+    assert.deepEqual(JSON.parse(sent[1].options.body), { email: 'person@example.com', created_at: CREATED });
+    assert.deepEqual(puts.map(({ value, ttl }) => [value.status, ttl]), [['received', 180], ['delivered', 2592000]]);
+
     assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'already_welcomed' } });
-    assert.deepEqual(JSON.parse(values.get('welcome-log')).map(({ status }) => status), ['skipped', 'sent']);
-    assert.equal(calls.fetch.length, 2);
-    assert.equal(calls.statePut.length, 4);
-    assert.equal(calls.reads, 1);
+    assert.equal(sent.length, 2);
+    assert.equal(values.size, 1);
+    assert.equal(db.docs.length, 1);
+    const [stateKey, stateValue] = [...values][0];
+    const { attempt_id, customer_key, ...rest } = db.docs[0];
+    assert.equal(stateKey, `delivery-${attempt_id}`);
+    assert.match(customer_key, /^[a-f0-9]{64}$/);
+    assert.deepEqual(rest, { event_at: '2026-10-08T17:00:00.000Z', status: 'delivered', capture_id: 'abc123',
+      received_at: '2026-10-08T17:00:05.000Z', completed_at: '2026-10-08T17:00:05.000Z', error_category: null });
+    assert.deepEqual(JSON.parse(stateValue),
+      { status: 'delivered', capture_id: 'abc123', completed_at: rest.completed_at });
+    assert.equal(db.stats.connected, db.stats.closed);
   });
 }
 
-test('entity_id-only delivery and id-shaped redelivery share welcomed marker and log', async () => {
-  const { handler, calls, values } = setup(null, successfulFetch());
-  const alternate = event();
-  delete alternate.data.value.id;
-  alternate.data.value.entity_id = '123';
-  assert.deepEqual(await handler(alternate), { statusCode: 200, body: { capture_id: 'abc123' } });
-  assert.deepEqual(calls.stateGet, ['welcomed-123', 'in-progress-123', 'welcome-log']);
-  assert.deepEqual(calls.statePut.map(({ key }) => key), ['in-progress-123', 'welcomed-123', 'welcome-log']);
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'already_welcomed' } });
-  assert.equal(calls.fetch.length, 2);
-  assert.equal(JSON.parse(values.get('welcome-log')).length, 2);
+test('id-shaped and entity_id-shaped events resolve to the same attempt; id wins when both exist', async () => {
+  const { handler, sent, db } = setup();
+  await handler(event({ id: undefined, entity_id: '123' }));
+  assert.equal((await handler(event({ id: 123, entity_id: '456' }))).body.reason, 'already_welcomed');
+  assert.equal(sent.length, 2);
+  assert.equal(db.docs.length, 1);
+  await handler(event({ id: 456 }));
+  assert.equal(db.docs.length, 2);
+  assert.notEqual(db.docs[0].customer_key, db.docs[1].customer_key);
 });
 
-test('id takes precedence over entity_id when both are present', async () => {
-  const { handler, calls } = setup(null, successfulFetch());
-  const both = event();
-  both.data.value.entity_id = '456';
-  assert.deepEqual(await handler(both), { statusCode: 200, body: { capture_id: 'abc123' } });
-  assert.deepEqual(calls.stateGet, ['welcomed-123', 'in-progress-123', 'welcome-log']);
+test('concurrent deliveries of one event send once', async () => {
+  const { handler, sent, db } = setup();
+  const results = await Promise.all([handler(event()), handler(event()), handler(event())]);
+  assert.equal(sent.length, 2);
+  assert.equal(db.docs.length, 1);
+  assert.equal(results.filter(({ body }) => body.capture_id).length, 1);
+  assert.equal(results.filter(({ body }) => body.reason === 'in_progress').length, 2);
 });
 
-test('in-progress delivery skips capture and logs skipped', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); }, {
-    get: async (key) => key === 'in-progress-123' ? { value: '{}' } : undefined,
-  });
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'in_progress' } });
-  assert.equal(calls.fetch.length, 0);
-  assert.deepEqual(calls.statePut.map(({ key, value, options }) => [key, JSON.parse(value)[0].status, options.ttl]),
-    [['welcome-log', 'skipped', 2592000]]);
-  assert.equal(calls.init, 0);
+test('profile updates skip State, database and outbound calls, including through the real export', async () => {
+  const { handler, sent, puts, db } = setup();
+  const update = event({ updated_at: '2026-10-09 09:00:00' });
+  assert.deepEqual(await handler(update), { statusCode: 200, body: { skipped: true, reason: 'update' } });
+  assert.deepEqual(await main(update), { statusCode: 200, body: { skipped: true, reason: 'update' } });
+  assert.deepEqual([sent.length, puts.length, db.stats.connected], [0, 0, 0]);
 });
 
-test('profile update skips State, configuration lookup and outbound calls', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); });
-  assert.deepEqual(await handler(event('2026-10-09 09:00:00')),
-    { statusCode: 200, body: { skipped: true, reason: 'update' } });
-  assert.equal(calls.stateInit, 0);
-  assert.equal(calls.init, 0);
-  assert.equal(calls.fetch.length, 0);
-  assert.deepEqual(await main(event('2026-10-09 09:00:00')),
-    { statusCode: 200, body: { skipped: true, reason: 'update' } });
-});
-
-for (const failingPhase of ['capture', 'update']) {
-  test(`transient ${failingPhase} failure retries three times, logs failed, without welcomed marker`, async () => {
-    const { handler, calls, values } = setup(null, async (url) => {
-      if (url === captureUrl && failingPhase === 'update') {
-        return response(200, { capture_id: 'abc123', update_url: `${captureUrl}/abc123` });
-      }
-      return response(503);
-    });
-    assert.deepEqual(await handler(event()), { statusCode: 502, body: { error: 'welcome_notification_failed' } });
-    assert.equal(calls.fetch.length, failingPhase === 'capture' ? 3 : 4);
-    assert.equal(values.has('welcomed-123'), false);
-    assert.deepEqual(calls.statePut.map(({ key }) => key), ['in-progress-123', 'welcome-log']);
-    assert.equal(JSON.parse(values.get('welcome-log'))[0].status, 'failed');
-  });
-}
-
-test('transient capture failure recovers on retry', async () => {
-  let attempts = 0;
-  const { handler, calls, values } = setup(null, async (url) => {
-    if (url === captureUrl && ++attempts === 1) return response(502);
-    return url === captureUrl
-      ? response(200, { capture_id: 'abc123', update_url: `${captureUrl}/abc123` }) : response(200);
-  });
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { capture_id: 'abc123' } });
-  assert.equal(calls.fetch.length, 3);
-  assert.equal(JSON.parse(values.get('welcome-log'))[0].status, 'sent');
-});
-
-test('only malformed data.value returns 400 invalid_event without log or State access', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); });
-  for (const payload of [undefined, {}, { data: {} }, { data: { value: null } },
-    { data: { value: 'text' } }, { data: { value: [] } }]) {
+test('malformed events are rejected and invalid fields skipped before any storage or send', async () => {
+  const { handler, sent, puts, db } = setup();
+  for (const payload of [undefined, {}, { data: {} }, { data: { value: null } }, { data: { value: 'x' } }, { data: { value: [] } }]) {
     assert.deepEqual(await handler(payload), { statusCode: 400, body: { error: 'invalid_event' } });
   }
-  assert.equal(calls.stateInit, 0);
-  assert.equal(calls.fetch.length, 0);
+  for (const [overrides, reason] of [
+    [{ created_at: undefined }, 'missing_timestamps'], [{ created_at: 'soon', updated_at: 'soon' }, 'missing_timestamps'],
+    [{ id: undefined }, 'missing_customer_id'], [{ id: { $ne: null } }, 'missing_customer_id'],
+    [{ id: 'a:b', entity_id: '123' }, 'missing_customer_id'], [{ id: 0 }, 'missing_customer_id'],
+    [{ email: undefined }, 'missing_email'], [{ email: 'invalid' }, 'missing_email'],
+  ]) assert.deepEqual(await handler(event(overrides)), { statusCode: 200, body: { skipped: true, reason } });
+  assert.deepEqual([sent.length, puts.length, db.stats.connected], [0, 0, 0]);
 });
 
-test('validation skips have precedence and log reason without PII, id, State keys or entries', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); });
-  const logs = [];
-  const originalInfo = console.info;
-  console.info = (line) => logs.push(line);
-  try {
-    const missingTimestamps = event('2026-10-09 09:00:00');
-    delete missingTimestamps.data.value.created_at;
-    delete missingTimestamps.data.value.id;
-    missingTimestamps.data.value.email = 'private.invalid@example.com';
-    const update = event('2026-10-09 09:00:00');
-    delete update.data.value.id;
-    update.data.value.email = 'invalid';
-    const missingId = event();
-    delete missingId.data.value.id;
-    missingId.data.value.entity_id = 'unsafe:id';
-    missingId.data.value.email = 'private.invalid@example.com';
-    const missingEmail = event();
-    delete missingEmail.data.value.email;
-    for (const [payload, reason] of [
-      [missingTimestamps, 'missing_timestamps'], [update, 'update'],
-      [missingId, 'missing_customer_id'], [missingEmail, 'missing_email'],
-      [{ data: { value: { ...event().data.value, email: 'invalid' } } }, 'missing_email'],
-    ]) {
-      assert.deepEqual(await handler(payload), { statusCode: 200, body: { skipped: true, reason } });
-    }
-  } finally { console.info = originalInfo; }
-  assert.equal(calls.stateInit, 0);
-  assert.equal(calls.init, 0);
-  assert.equal(calls.fetch.length, 0);
-  assert.equal(calls.statePut.length, 0);
-  assert.deepEqual(logs.map((line) => JSON.parse(line)), [
-    'missing_timestamps', 'update', 'missing_customer_id', 'missing_email', 'missing_email',
-  ].map((reason) => ({ operation: 'customer_welcome', phase: 'validation', reason })));
-  assert.ok(logs.every((line) => !line.includes('example.com') && !line.includes('123') &&
-    !line.includes('welcomed-') && !line.includes('in-progress-')));
+test('a cleared webhook URL disables sending without an error or a stored attempt', async () => {
+  const { handler, sent, db } = setup({ config: '  ' });
+  assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'webhook_disabled' } });
+  assert.deepEqual([sent.length, db.docs.length], [0, 0]);
 });
 
-test('invalid id does not fall through to present entity_id', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); });
-  const invalid = event();
-  invalid.data.value.id = 'a:b';
-  invalid.data.value.entity_id = '123';
-  assert.deepEqual(await handler(invalid), { statusCode: 200, body: { skipped: true, reason: 'missing_customer_id' } });
-  assert.equal(calls.stateInit, 0);
+test('invalid or unreadable configuration and a missing key secret fail explicitly', async () => {
+  const cases = [
+    [setup({ config: 'http://not-secure.example/capture' }), event()],
+    [setup({ readConfig: async () => { throw new Error('read failed'); } }), event()],
+    [setup(), { ...event(), CUSTOMER_KEY_SECRET: undefined }],
+    [setup(), { ...event(), CUSTOMER_KEY_SECRET: '$CUSTOMER_KEY_SECRET' }],
+  ];
+  for (const [{ handler, sent, db }, payload] of cases) {
+    assert.deepEqual(await handler(payload), { statusCode: 500, body: { error: 'configuration_error' } });
+    assert.deepEqual([sent.length, db.docs.length], [0, 0]);
+  }
 });
 
-test('invalid merchant URL fails without outbound requests', async () => {
-  const { handler, calls } = setup('http://not-secure.example/capture', async () => { throw new Error('unexpected request'); });
-  assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'configuration_error' } });
-  assert.equal(calls.fetch.length, 0);
-});
-
-test('configuration read failure does not silently use default', async () => {
-  const handler = createHandler({
-    configurationSchema: schema,
-    initializeState: async () => ({ get: async () => undefined, put: async () => 'in-progress-123' }),
-    initializeConfig: async () => {}, globalScope: () => ({}),
-    readConfig: async () => { throw new Error('read failed'); },
-    fetchImpl: async () => { throw new Error('unexpected request'); },
-  });
-  assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'configuration_error' } });
-});
-
-test('rejects update URL outside configured host without sending customer data', async () => {
-  const { handler, calls, values } = setup(customUrl, async () => response(200, {
-    capture_id: 'abc123', update_url: 'https://other.example/capture',
-  }));
-  assert.deepEqual(await handler(event()), { statusCode: 502, body: { error: 'welcome_notification_failed' } });
-  assert.equal(calls.fetch.length, 1);
-  assert.equal(values.has('welcomed-123'), false);
-  assert.equal(JSON.parse(values.get('welcome-log'))[0].status, 'failed');
-});
-
-for (const phase of ['init', 'get', 'put']) {
-  test(`State ${phase} failure returns 500 and does not send`, async () => {
-    const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); }, {
-      [phase]: async () => { throw new Error('private state error details'); },
-    });
-    assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'state_error' } });
-    assert.equal(calls.fetch.length, 0);
-    assert.equal(calls.init, 0);
+for (const [label, fetchImpl, category, calls] of [
+  ['timeout', async () => { throw named('TimeoutError'); }, 'timeout', 3],
+  ['network failure', async () => { throw named('TypeError'); }, 'upstream_unavailable', 3],
+  ['503', async () => response(503), 'upstream_unavailable', 3],
+  ['rejection', async () => response(422), 'upstream_rejected', 1],
+  ['503 on the second call', async (url) => url === BASE ? accept()(url) : response(503), 'upstream_unavailable', 4],
+  ['foreign update URL', async () => response(200, { capture_id: 'abc123', update_url: 'https://other.example/x' }), 'invalid_upstream_response', 1],
+  ['oversized capture ID', async () => response(200, { capture_id: 'x'.repeat(200), update_url: `${BASE}/x` }), 'invalid_upstream_response', 1],
+]) {
+  test(`upstream ${label} is recorded as failed/${category} and a redelivery may retry`, async () => {
+    let broken = true;
+    const { handler, values, sent, db } = setup({ fetchImpl: (url) => broken ? fetchImpl(url) : accept()(url) });
+    assert.deepEqual(await handler(event()), { statusCode: 502, body: { error: 'welcome_notification_failed' } });
+    assert.equal(sent.length, calls);
+    assert.deepEqual([db.docs[0].status, db.docs[0].error_category], ['failed', category]);
+    assert.deepEqual(JSON.parse([...values.values()][0]), { status: 'failed', error_category: category });
+    broken = false;
+    assert.equal((await handler(event())).body.capture_id, 'abc123');
+    assert.equal(db.docs.length, 1);
+    assert.deepEqual([db.docs[0].status, db.docs[0].error_category], ['delivered', null]);
   });
 }
 
-test('failure to write welcomed marker returns 500 without reporting success', async () => {
-  const { handler, calls } = setup(null, successfulFetch(), {
-    put: async (key) => { if (key === 'welcomed-123') throw new Error('private state error details'); return key; },
+test('a transient failure recovers within one delivery', async () => {
+  let first = true;
+  const { handler, sent } = setup({ fetchImpl: async (url) => {
+    if (first) { first = false; return response(502); }
+    return accept()(url);
+  } });
+  assert.equal((await handler(event())).body.capture_id, 'abc123');
+  assert.equal(sent.length, 3);
+});
+
+for (const phase of ['connect', 'findOneAndUpdate']) {
+  test(`database ${phase} failure before sending returns an error and sends nothing`, async () => {
+    const { handler, sent, db } = setup();
+    db.fail.set(phase, dbError('person@example.com'));
+    assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'history_error' } });
+    assert.equal(sent.length, 0);
+    db.fail.clear();
+    assert.equal((await handler(event())).body.capture_id, 'abc123');
   });
+}
+
+test('database failure after sending is reported, then repaired by redelivery without a second send', async () => {
+  const { handler, sent, db } = setup();
+  db.fail.set('updateOne', dbError('down'));
+  assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'history_error' } });
+  assert.equal(db.docs[0].status, 'received');
+  db.fail.clear();
+  assert.equal((await handler(event())).body.reason, 'already_welcomed');
+  assert.deepEqual([db.docs[0].status, db.docs[0].capture_id, sent.length], ['delivered', 'abc123', 2]);
+});
+
+test('State init and read failures return an error before sending', async () => {
+  for (const phase of ['init', 'get']) {
+    const { handler, sent } = setup({ state: { [phase]: () => { throw new Error('private'); } } });
+    assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'state_error' } });
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('State write failure before sending releases the claim so a retry can send', async () => {
+  let broken = true;
+  const { handler, sent, db } = setup({ state: { put: () => { if (broken) throw new Error('private'); } } });
   assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'state_error' } });
-  assert.equal(calls.fetch.length, 2);
-  assert.equal(calls.statePut.length, 2);
+  assert.deepEqual([sent.length, db.docs[0].error_category], [0, 'state_unavailable']);
+  broken = false;
+  assert.equal((await handler(event())).body.capture_id, 'abc123');
 });
 
-test('welcome-log write failure does not alter a successful send', async () => {
-  const { handler, calls } = setup(null, successfulFetch(), {
-    put: async (key) => { if (key === 'welcome-log') throw new TypeError('private@example.com'); return key; },
-  });
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { capture_id: 'abc123' } });
-  assert.deepEqual(calls.statePut.map(({ key }) => key), ['in-progress-123', 'welcomed-123', 'welcome-log']);
+test('State write failure after sending, or State expiry, is healed from history without a second send', async () => {
+  let broken = true;
+  const { handler, sent, values } = setup({ state: {
+    put: (key, value) => { if (broken && value.status === 'delivered') throw new Error('private'); },
+  } });
+  assert.deepEqual(await handler(event()), { statusCode: 500, body: { error: 'state_error' } });
+  broken = false;
+  values.clear();
+  assert.equal((await handler(event())).body.reason, 'already_welcomed');
+  assert.equal(sent.length, 2);
+  assert.equal(JSON.parse([...values.values()][0]).status, 'delivered');
 });
 
-test('welcome-log read failure leaves duplicate-skip response unchanged', async () => {
-  const { handler, calls } = setup(null, async () => { throw new Error('unexpected request'); }, {
-    get: async (key) => {
-      if (key === 'welcomed-123') return { value: '{}' };
-      if (key === 'welcome-log') throw new TypeError('private@example.com');
-      return undefined;
-    },
-  });
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'already_welcomed' } });
-  assert.equal(calls.fetch.length, 0);
+test('an abandoned claim is only taken over after its lease expires', async () => {
+  const { handler, sent, db, clock, values } = setup();
+  await handler(event());
+  Object.assign(db.docs[0], { status: 'received', completed_at: null, capture_id: null });
+  values.clear();
+  clock.ms += LEASE_MS;
+  assert.equal((await handler(event())).body.reason, 'in_progress');
+  clock.ms += 1;
+  assert.equal((await handler(event())).body.capture_id, 'abc123');
+  assert.equal(sent.length, 4);
 });
 
-test('welcome-log prepends latest and keeps only fifty entries', async () => {
-  const old = Array.from({ length: 50 }, (_, entityId) => ({ entityId }));
-  let written;
-  const { handler } = setup(null, async () => { throw new Error('unexpected request'); }, {
-    get: async (key) => key === 'welcomed-123' ? { value: '{}' }
-      : key === 'welcome-log' ? { value: JSON.stringify(old) } : undefined,
-    put: async (key, value, options) => { written = { key, value: JSON.parse(value), options }; },
+test('privacy: no name, email, token, raw ID or upstream text in logs, State, history or responses', async () => {
+  const outputs = [];
+  const logs = await captureLogs(async () => {
+    const scenarios = [
+      setup(), setup({ config: '' }), setup({ config: 'http://x' }),
+      setup({ fetchImpl: async () => { throw named('TypeError'); } }),
+      setup({ fetchImpl: async () => response(422, { message: 'person@example.com token-xyz' }) }),
+      setup({ state: { get: () => { throw named('Error'); } } }),
+    ];
+    const broken = setup();
+    broken.db.fail.set('findOneAndUpdate', dbError('person@example.com token-xyz'));
+    for (const { handler, values, db } of [...scenarios, broken]) {
+      const payload = event({ id: 987654321, firstname: 'Personname' });
+      outputs.push(await handler(payload), await handler(payload), [...values], db.docs);
+    }
   });
-  assert.deepEqual(await handler(event()), { statusCode: 200, body: { skipped: true, reason: 'already_welcomed' } });
-  assert.equal(written.key, 'welcome-log');
-  assert.equal(written.options.ttl, 2592000);
-  assert.equal(written.value.length, 50);
-  assert.equal(written.value[0].entityId, 123);
-  assert.equal(written.value[49].entityId, 48);
+  assert.ok(logs.length > 0);
+  for (const text of [...logs, JSON.stringify(outputs)]) {
+    assert.doesNotMatch(text, /person@example|Personname|token-xyz|987654321|unit-test-only/);
+  }
 });
