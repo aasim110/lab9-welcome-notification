@@ -6,7 +6,7 @@ export default defineConfig({
     id: "customer-welcome-notifier-lab9",
     displayName: "customer-welcome-notifier-lab9",
     description: "Notifies an external welcome service when a new Commerce customer account is created, ignoring later profile or address updates.",
-    version: "1.2.0",
+    version: "1.2.1",
     upgradeMode: "manual",
   },
   eventing: {
@@ -74,7 +74,6 @@ export default defineConfig({
         title: "Welcome Delivery History",
         path: "#/delivery-history",
         selectionLimit: 1,
-        aclProtected: true,
       }],
     },
     // This extension point cannot create a dedicated top-level "Customer Welcome" group.
@@ -83,7 +82,6 @@ export default defineConfig({
       label: "Welcome Delivery History",
       description: "Welcome notification delivery attempts for a customer.",
       parentMenu: MENU_CUSTOMERS,
-      aclProtected: true,
     },
   },
 });
